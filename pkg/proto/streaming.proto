@@ -871,6 +871,16 @@ message VChannelMeta {
     uint64 create_collection_time_tick = 7;
     // Recovery format of this VChannel and its schema history. Absent on legacy records.
     int64 recovery_version = 8;
+    uint64 truncate_time_tick = 9; // Last observed collection truncate.
+    repeated GlobalStatsStart global_stats_starts = 10;
+}
+
+// First local WAL boundary that enabled a format. Replaying an older growing
+// segment uses its existing create_segment_time_tick to select the policy.
+message GlobalStatsStart {
+    int64 field_id = 1;
+    string format = 2;
+    uint64 start_time_tick = 3;
 }
 
 // CollectionInfoOfVChannel is the collection info in vchannel.

@@ -35,6 +35,7 @@ import (
 	"github.com/milvus-io/milvus/internal/util/initcore"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/objectstorage"
+	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/messagespb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
@@ -148,6 +149,7 @@ func crashTestPack(collectionID, partitionID, segmentID int64, vchannel string, 
 			SegmentId:        segmentID,
 			Vchannel:         vchannel,
 			StorageVersion:   storage.StorageV3,
+			Stat:             &streamingpb.SegmentAssignmentStat{ModifiedRows: 1, Level: datapb.SegmentLevel_L1},
 			PersistedStorage: &streamingpb.L1SegmentPersistedStorage{},
 		},
 		CollectionID: collectionID,

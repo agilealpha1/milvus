@@ -198,10 +198,11 @@ func newModule(config ModuleConfig, adoptVChannelMeta bool) (*VChannelRecoveryMo
 
 func (m *VChannelRecoveryModule) segmentViewConfig() segment.ViewConfig {
 	return segment.ViewConfig{
-		Runtime:    m.runtime,
-		Lifecycle:  m.segmentLifecycle,
-		PackWriter: m.segmentPackWriter,
-		Owner:      m,
+		GlobalStatsStarts: m.vchannelView.globalStatsStarts(),
+		Runtime:           m.runtime,
+		Lifecycle:         m.segmentLifecycle,
+		PackWriter:        m.segmentPackWriter,
+		Owner:             m,
 	}
 }
 
@@ -261,7 +262,10 @@ func (m *VChannelRecoveryModule) ObserveMessage(
 		}
 	case message.MessageTypeFlush:
 		m.handleFlushMessage(ctx, retained)
-	case message.MessageTypeManualFlush, message.MessageTypeFlushAll, message.MessageTypeAlterWAL, message.MessageTypeCreateSnapshot:
+	case message.MessageTypeManualFlush:
+		m.vchannelView.observeGlobalStatsFlush(message.MustAsImmutableManualFlushMessageV2(msg))
+		m.flushAllSegmentsCreatedBefore(ctx, retained)
+	case message.MessageTypeFlushAll, message.MessageTypeAlterWAL, message.MessageTypeCreateSnapshot:
 		m.flushAllSegmentsCreatedBefore(ctx, retained)
 	}
 	if err := m.l0Materializer.ObserveMessage(ctx, retained); err != nil {

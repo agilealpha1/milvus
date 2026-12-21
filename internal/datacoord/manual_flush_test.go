@@ -96,11 +96,13 @@ func TestManualFlushSyncCompletion(t *testing.T) {
 				t.Fatal(ctx.Err())
 			}
 			require.Equal(t, message.MessageTypeManualFlush, msg.MessageType())
+			require.Empty(t, message.IdempotencyKeyOf(msg))
 			require.True(t, msg.IsUnreplicable())
 			require.Equal(t, message.BroadcastAckModeSyncUp, msg.BroadcastHeader().AckMode)
 			require.ElementsMatch(t, coll.VChannelNames, msg.BroadcastHeader().VChannels)
 			require.Zero(t, msg.BarrierTimeTick())
 			require.Zero(t, message.MustAsBroadcastManualFlushMessageV2(msg).Header().GetFlushTs())
+			require.Empty(t, message.MustAsBroadcastManualFlushMessageV2(msg).MustBody().GetGlobalStatsTargets())
 			select {
 			case <-done:
 				t.Fatal("Flush returned before consuming-side completion")
