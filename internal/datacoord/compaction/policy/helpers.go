@@ -26,17 +26,15 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/datacoord/index"
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
-	"github.com/milvus-io/milvus/internal/streamingcoord/server/broadcaster/broadcast"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
-	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 )
 
 // HasPendingTruncate also applies to manual compactions, which may bypass
 // the collection's automatic compaction setting.
 func HasPendingTruncate(collectionID int64) bool {
-	return broadcast.HasPendingBroadcast(collectionID, message.MessageTypeTruncateCollection)
+	return meta.HasPendingTruncate(collectionID)
 }
 
 func IsCollectionAutoCompactionEnabled(coll *meta.CollectionInfo) bool {
@@ -274,7 +272,7 @@ type CompactionInfo struct {
 // if not set, returns global auto compaction config.
 func GetCollectionAutoCompactionEnabled(properties []*commonpb.KeyValuePair) (bool, error) {
 	// Older coordinators leave this property until truncate AckAll succeeds.
-	if _, ok := common.GetStringValue(properties, common.CollectionOnTruncatingKey); ok {
+	if meta.IsCollectionTruncating(properties) {
 		return false, nil
 	}
 	v, ok := common.GetStringValue(properties, common.CollectionAutoCompactionKey)
@@ -300,10 +298,14 @@ func GetCompactionMergeInfo(task *datapb.CompactionTask) *milvuspb.CompactionMer
 	if len(task.GetResultSegments()) > 0 {
 		target = task.GetResultSegments()[0]
 	}
-	// Restore is a Coordinator execution mode; workers and public APIs use the ordinary L0 type.
 	typ := task.GetType()
-	if typ == datapb.CompactionType_RestoreLevel0DeleteCompaction {
+	switch typ {
+	case datapb.CompactionType_RestoreLevel0DeleteCompaction:
+		// Restore is a Coordinator execution mode. Workers and public APIs use the ordinary L0 type.
 		typ = datapb.CompactionType_Level0DeleteCompaction
+	case datapb.CompactionType_GlobalStatsCompaction:
+		// shortcut: report Merge until milvus-proto exposes a Global Stats compaction type.
+		typ = datapb.CompactionType_MergeCompaction
 	}
 	return &milvuspb.CompactionMergeInfo{
 		Sources:       task.GetInputSegments(),

@@ -18,6 +18,7 @@ package meta
 
 import (
 	"context"
+	"slices"
 
 	"github.com/cockroachdb/errors"
 	"github.com/samber/lo"
@@ -386,6 +387,9 @@ func mergeTransitionOntoRecord(current, group *model.SegmentChangeGroup) *model.
 	updated.PublishEpoch = group.PublishEpoch
 	updated.CommitTime = group.CommitTime
 	updated.FailReason = group.FailReason
+	if updated.IsTerminal() {
+		updated.GlobalStats = nil
+	}
 	return updated
 }
 
@@ -688,7 +692,7 @@ func (m *Meta) UpdateSegmentsInfoAndChangeGroupsAndDataView(ctx context.Context,
 }
 
 func (m *Meta) updateSegmentsInfoAndChangeGroups(ctx context.Context, dataView *viewpb.DataViewOfCollection, groupActions []metastore.UpdateAction, operators ...UpdateOperator) error {
-	return m.updateSegmentChanges(ctx, dataView, groupActions, false, operators...)
+	return m.updateSegmentChanges(ctx, groupPublication{view: dataView}, groupActions, operators...)
 }
 
 // updateSegmentsInfoAndChangeGroupsLocked is shared with compaction completion,
@@ -719,16 +723,26 @@ func segmentChangeGroupSegmentIDs(g *model.SegmentChangeGroup) []int64 {
 // updateSegmentChanges takes segment writer locks before groupMu. Group-only
 // actions also lock their referenced segments, so registration cannot race an
 // ordinary segment write that has already checked its visibility.
-// recovery completes a publication before DataView recovery or workers start.
-func (m *Meta) updateSegmentChanges(ctx context.Context, dataView *viewpb.DataViewOfCollection, groupActions []metastore.UpdateAction, recovery bool, operators ...UpdateOperator) error {
+func (m *Meta) updateSegmentChanges(ctx context.Context, pub groupPublication, groupActions []metastore.UpdateAction, operators ...UpdateOperator) error {
 	locks, pack, err := m.runOperators(append([]UpdateOperator{m.segmentChangeReferences(ctx, groupActions)}, operators...))
 	defer locks.release()
 	if err != nil {
 		return err
 	}
+	if m.globalStats != nil && slices.ContainsFunc(groupActions, func(action metastore.UpdateAction) bool {
+		group, _ := action.Entry.(*model.SegmentChangeGroup)
+		return group != nil && group.State == model.SegmentChangeStateCommitted
+	}) {
+		m.globalStatsMu.Lock()
+		defer m.globalStatsMu.Unlock()
+		// Retry with a private snapshot if the first registration raced preparation.
+		if pub.mayReuseView && len(m.globalStats.byCollection[pub.view.GetCollectionId()]) != 0 {
+			return merr.WrapErrServiceNotReadyMsg("Global stats registered while preparing DataView for collection %d", pub.view.GetCollectionId())
+		}
+	}
 	m.groupMu.Lock()
 	defer m.groupMu.Unlock()
-	return m.applySegmentChangesLocked(ctx, dataView, groupActions, nil, recovery, pack)
+	return m.applySegmentChangesLocked(ctx, pub.view, groupActions, nil, pub.recovery, pack)
 }
 
 func (m *Meta) segmentChangeReferences(ctx context.Context, groupActions []metastore.UpdateAction) UpdateOperator {
@@ -946,7 +960,7 @@ func (m *Meta) applySegmentChangesLocked(ctx context.Context, dataView *viewpb.D
 		}
 	}
 
-	if len(updatePack.Segments) == 0 && len(groupActions) == 0 && dataView == nil {
+	if len(updatePack.Segments) == 0 && len(groupActions) == 0 && dataView == nil && len(updatePack.importReceipts) == 0 {
 		return nil
 	}
 
@@ -974,7 +988,7 @@ func (m *Meta) applySegmentChangesLocked(ctx context.Context, dataView *viewpb.D
 			delete(updatePack.Segments, updatePack.fromSaveBinlogPathSegmentID)
 			delete(updatePack.Increments, updatePack.fromSaveBinlogPathSegmentID)
 			updatePack.fromSaveBinlogPathSegmentID = 0
-			if len(updatePack.Segments) == 0 && len(groupActions) == 0 && dataView == nil {
+			if len(updatePack.Segments) == 0 && len(groupActions) == 0 && dataView == nil && len(updatePack.importReceipts) == 0 {
 				return nil
 			}
 		} else {
@@ -1140,6 +1154,32 @@ func (m *Meta) applySegmentChangesLocked(ctx context.Context, dataView *viewpb.D
 		return err
 	}
 	actions = append(actions, segmentActions...)
+	// Only the visibility write adopts contributions. Staging and private sorts
+	// may persist receipts, but cannot change the serving Global.
+	var heads []*model.GlobalStatsInfo
+	var bindStats bool
+	for _, action := range groupActions {
+		group, ok := action.Entry.(*model.SegmentChangeGroup)
+		if !ok || group.State != model.SegmentChangeStateCommitted || action.Type != metastore.ActionUpdate {
+			continue
+		}
+		// The pending references belong to READY. The terminal record releases them.
+		next, edits, err := m.prepareGroupStats(ctx, m.segmentChangeGroups[group.GroupID], updatePack)
+		if err != nil {
+			return err
+		}
+		// The visibility write can succeed before the terminal group write.
+		// A retry rebuilds the View from the already published head.
+		bindStats = bindStats || len(next) > 0 || m.globalStats != nil && len(m.globalStats.byCollection[group.CollectionID]) > 0
+		heads = append(heads, next...)
+		actions = append(actions, edits...)
+	}
+	actions = append(actions, updatePack.importReceipts...)
+	if bindStats && dataView != nil {
+		segments := m.Segments.GetSegmentsBySelector(WithCollection(dataView.CollectionId))
+		segments = m.filterStagedSegmentsLocked(dataView.CollectionId, segments)
+		m.bindGlobalStatsLocked(dataView, segments, heads, updatePack.Segments, actions)
+	}
 	var publishedStats []*datapb.PartitionStatsInfo
 	for _, action := range groupActions {
 		entry, ok := action.Entry.(*model.SegmentChangeGroup)
@@ -1210,6 +1250,9 @@ func (m *Meta) applySegmentChangesLocked(ctx context.Context, dataView *viewpb.D
 	// are installed.
 	if err := update(m.Catalog.Update, actions); err != nil {
 		return err
+	}
+	if len(heads) > 0 || len(updatePack.importReceipts) > 0 {
+		m.globalStats.publish(heads, actions)
 	}
 	m.publishUpdatedSegments(lo.Values(updatePack.Segments))
 	for _, action := range actions {

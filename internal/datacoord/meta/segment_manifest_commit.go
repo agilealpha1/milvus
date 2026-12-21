@@ -513,7 +513,7 @@ func (m *Meta) commitSegmentManifestLocked(ctx context.Context, commit SegmentMa
 			segment = latest
 		}
 
-		updated, err := m.applySegmentCatalogMutation(segment, commit.CatalogMutation)
+		pack, err := m.applySegmentCatalogMutation(segment, commit.CatalogMutation)
 		if err != nil {
 			// Preserve UpdateSegmentsInfo's contract for stale SaveBinlogPaths
 			// requests: the prepared immutable revision remains unpublished and
@@ -524,6 +524,7 @@ func (m *Meta) commitSegmentManifestLocked(ctx context.Context, commit SegmentMa
 			}
 			return err
 		}
+		updated := pack.Segments[segment.GetID()]
 		moveFieldLogicalSizes(updated.SegmentInfo, manifestPath)
 		for _, staged := range stagedIndexes {
 			if !staged.PublishSummary || staged.Summary == nil {
@@ -567,8 +568,28 @@ func (m *Meta) commitSegmentManifestLocked(ctx context.Context, commit SegmentMa
 			return err
 		}
 
+		var heads []*model.GlobalStatsInfo
+		var edits []metastore.UpdateAction
+		if pack.backfillStats != nil {
+			m.globalStatsMu.Lock()
+			defer m.globalStatsMu.Unlock()
+			global, err := pack.backfillStats()
+			if err != nil {
+				return err
+			}
+			if global != nil {
+				heads, edits, err = m.prepareGlobalStats(global)
+				if err != nil {
+					return err
+				}
+				actions = append(actions, edits...)
+			}
+		}
 		if err := m.Catalog.UpdateAtomic(ctx, actions...); err != nil {
 			return merr.Wrap(err, "publish segment manifest")
+		}
+		if len(heads) > 0 {
+			m.globalStats.publish(heads, edits)
 		}
 		// Memory is installed only after the catalog write has succeeded while the
 		// same writer lock still excludes competing full-record writers.
@@ -1074,7 +1095,7 @@ func validatePreparedManifest(baseManifest, preparedManifest string) error {
 	return nil
 }
 
-func (m *Meta) applySegmentCatalogMutation(current *SegmentInfo, mutation SegmentCatalogMutation) (*SegmentInfo, error) {
+func (m *Meta) applySegmentCatalogMutation(current *SegmentInfo, mutation SegmentCatalogMutation) (*UpdateSegmentPack, error) {
 	pack := &UpdateSegmentPack{
 		Meta:       m,
 		Segments:   make(map[int64]*SegmentInfo),
@@ -1097,6 +1118,7 @@ func (m *Meta) applySegmentCatalogMutation(current *SegmentInfo, mutation Segmen
 	segment := pack.Get(current.GetID())
 	if segment == nil {
 		segment = current.Clone()
+		pack.Segments[current.GetID()] = segment
 	}
 	applySegmentCatalogTypedFields(segment, mutation)
 	if err := m.validateSegmentChangeVisibility(pack.Segments); err != nil {
@@ -1105,7 +1127,7 @@ func (m *Meta) applySegmentCatalogMutation(current *SegmentInfo, mutation Segmen
 	if err := pack.Validate(); err != nil {
 		return nil, err
 	}
-	return segment, nil
+	return pack, nil
 }
 
 func StaleSegmentManifestError(segmentID int64, expected, current string) error {

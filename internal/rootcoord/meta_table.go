@@ -29,6 +29,7 @@ import (
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
+	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/featureusage"
 	"github.com/milvus-io/milvus/internal/metacache"
 	"github.com/milvus-io/milvus/internal/metastore"
@@ -179,8 +180,9 @@ type MetaTable struct {
 	quotaDirty        map[int64]uint64
 	quotaReset        bool
 
-	ctx     context.Context
-	catalog metastore.RootCoordCatalog
+	ctx                    context.Context
+	catalog                metastore.RootCoordCatalog
+	partitionDropCommitter func(context.Context, *model.Partition, func()) error
 
 	tsoAllocator tso.Allocator
 
@@ -1618,17 +1620,28 @@ func (mt *MetaTable) DropPartition(ctx context.Context, collectionID UniqueID, p
 			}
 			clone := part.Clone()
 			clone.State = pb.PartitionState_PartitionDropping
-			ctx1 := contextutil.WithTenantID(ctx, Params.CommonCfg.ClusterName.GetValue())
-			if err := mt.catalog.AlterPartition(ctx1, coll.DBID, part, clone, metastore.MODIFY, ts); err != nil {
-				return err
+			// Publish both metadata domains while the committer still holds its
+			// existing lock; a late producer must see the new partition list.
+			publish := func() {
+				newPartitions := make([]*model.Partition, len(coll.Partitions))
+				copy(newPartitions, coll.Partitions)
+				newPartitions[idx] = clone
+				coll.Partitions = newPartitions
+				mt.setCollectionLocked(coll)
 			}
-			// Copy-on-write so snapshots returned by ShallowClone never observe
-			// in-place updates through a shared partitions backing array.
-			newPartitions := make([]*model.Partition, len(coll.Partitions))
-			copy(newPartitions, coll.Partitions)
-			newPartitions[idx] = clone
-			coll.Partitions = newPartitions
-			mt.setCollectionLocked(coll)
+			ctx1 := contextutil.WithTenantID(ctx, Params.CommonCfg.ClusterName.GetValue())
+			if mt.partitionDropCommitter != nil && lo.ContainsBy(coll.Functions, func(f *model.Function) bool {
+				return f.Type == schemapb.FunctionType_BM25
+			}) {
+				if err := mt.partitionDropCommitter(ctx1, clone, publish); err != nil {
+					return err
+				}
+			} else {
+				if err := mt.catalog.AlterPartition(ctx1, coll.DBID, part, clone, metastore.MODIFY, ts); err != nil {
+					return err
+				}
+				publish()
+			}
 
 			// Remove from partition name index when dropping
 			if mt.partitionName2ID[collectionID] != nil {
