@@ -36,7 +36,9 @@ import (
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
 	"github.com/milvus-io/milvus/internal/datacoord/partitionstats"
 	"github.com/milvus-io/milvus/internal/datacoord/session"
+	"github.com/milvus-io/milvus/internal/metastore/model"
 	"github.com/milvus-io/milvus/internal/types"
+	"github.com/milvus-io/milvus/internal/util/clustering"
 	"github.com/milvus-io/milvus/internal/util/sessionutil"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
@@ -80,6 +82,8 @@ type CompactionTriggerManager struct {
 	indexMeta            *index.IndexMeta
 	compactionTargetMeta *targets.CompactionTargetMeta
 	policies             map[TickerType]policy.CompactionPolicy
+	compactionTaskMeta   *ctask.CompactionTaskMeta
+	globalStatsPending   map[model.GlobalStatsKey]*datapb.CompactionTask
 
 	l0Policy                    *policy.L0CompactionPolicy
 	clusteringPolicy            *policy.ClusteringCompactionPolicy
@@ -106,6 +110,7 @@ func NewCompactionTriggerManager(alloc allocator.Allocator, handler meta.Handler
 		meta:                 mt,
 		indexMeta:            indexMeta,
 		compactionTargetMeta: compactionTargetMeta,
+		compactionTaskMeta:   compactionTaskMeta,
 		policies:             make(map[TickerType]policy.CompactionPolicy),
 	}
 	// Initialize policies and keep separate pointers for frequently accessed ones
@@ -187,6 +192,8 @@ func (m *CompactionTriggerManager) loop(ctx context.Context) {
 	defer bumpSchemaVersionTicker.Stop()
 	targetTicker := time.NewTicker(Params.DataCoordCfg.MixCompactionTriggerInterval.GetAsDuration(time.Second))
 	defer targetTicker.Stop()
+	globalStatsTicker := time.NewTicker(30 * time.Second)
+	defer globalStatsTicker.Stop()
 	log.Info(ctx, "Compaction trigger manager start")
 	for {
 		select {
@@ -207,6 +214,8 @@ func (m *CompactionTriggerManager) loop(ctx context.Context) {
 			if _, exists := m.policies[TargetTicker]; exists {
 				m.handleTicker(ctx, TargetTicker)
 			}
+		case <-globalStatsTicker.C:
+			m.triggerGlobalStatsCompactions(ctx)
 		case segID := <-meta.GetStatsTaskChSingleton():
 			m.handleSortSignal(ctx, segID)
 		}
@@ -588,6 +597,10 @@ func (m *CompactionTriggerManager) SubmitClusteringViewToScheduler(ctx context.C
 	}
 	if collection == nil {
 		log.Warn(ctx, "collection not found when submitting clustering compaction", mlog.Int64("collectionID", cv.GetGroupLabel().CollectionID))
+		return
+	}
+	if err := clustering.ValidateSchema(collection.Schema); err != nil {
+		log.Warn(ctx, "cannot submit clustering compaction", mlog.Err(err))
 		return
 	}
 	if collection.IsExternal() {

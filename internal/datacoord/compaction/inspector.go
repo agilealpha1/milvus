@@ -37,6 +37,7 @@ import (
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
 	"github.com/milvus-io/milvus/internal/datacoord/partitionstats"
 	"github.com/milvus-io/milvus/internal/datacoord/task"
+	"github.com/milvus-io/milvus/internal/util/clustering"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
@@ -55,6 +56,7 @@ var maxCompactionTaskExecutionDuration = map[datapb.CompactionType]time.Duration
 	datapb.CompactionType_ClusteringCompaction:          60 * time.Minute,
 	datapb.CompactionType_SortCompaction:                20 * time.Minute,
 	datapb.CompactionType_BumpSchemaVersionCompaction:   30 * time.Minute,
+	datapb.CompactionType_GlobalStatsCompaction:         30 * time.Minute,
 }
 
 type CompactionInspector interface {
@@ -262,6 +264,8 @@ func (c *Inspector) schedule() []ctask.CompactionTask {
 		}
 
 		switch t.GetTaskProto().GetType() {
+		case datapb.CompactionType_GlobalStatsCompaction:
+			selected = append(selected, t)
 		case datapb.CompactionType_Level0DeleteCompaction, datapb.CompactionType_RestoreLevel0DeleteCompaction:
 			if t.GetTaskProto().GetType() == datapb.CompactionType_Level0DeleteCompaction && stagedL0Excludes.Contain(t.GetTaskProto().GetChannel()) {
 				// Never-dispatched L0 work can be replanned after publication.
@@ -615,6 +619,12 @@ func (c *Inspector) EnqueueCompactionWithContext(ctx context.Context, task *data
 func (c *Inspector) newCompactionTask(t *datapb.CompactionTask) (ctask.CompactionTask, error) {
 	var task ctask.CompactionTask
 	switch t.GetType() {
+	case datapb.CompactionType_GlobalStatsCompaction:
+		mt, ok := c.meta.(*meta.Meta)
+		if !ok {
+			return nil, merr.WrapErrServiceInternalMsg("global stats requires DataCoord metadata")
+		}
+		return ctask.NewGlobalStatsCompactionTask(t, mt, c.compactionTaskMeta), nil
 	case datapb.CompactionType_MixCompaction, datapb.CompactionType_SortCompaction:
 		task = ctask.NewMixCompactionTask(t, c.allocator, c.meta, c.compactionTaskMeta, c.ievm)
 	case datapb.CompactionType_Level0DeleteCompaction, datapb.CompactionType_RestoreLevel0DeleteCompaction:
@@ -635,6 +645,11 @@ func (c *Inspector) newCompactionTask(t *datapb.CompactionTask) (ctask.Compactio
 // recovery path and must never be re-stamped or have its reservations rolled back
 // by EnqueueCompaction's new-task failure handling.
 func (c *Inspector) admitCompactionTask(t *datapb.CompactionTask) (ctask.CompactionTask, error) {
+	if t.GetType() == datapb.CompactionType_ClusteringCompaction {
+		if err := clustering.ValidateSchema(t.GetSchema()); err != nil {
+			return nil, err
+		}
+	}
 	task, err := c.newCompactionTask(t)
 	if err != nil {
 		return nil, err
@@ -658,8 +673,20 @@ func (c *Inspector) admitCompactionTask(t *datapb.CompactionTask) (ctask.Compact
 // claimCompactionInputs validates input/snapshot state and atomically reserves
 // inputs. Both new tasks and recovered tasks without durable outputs need this.
 func (c *Inspector) claimCompactionInputs(t *datapb.CompactionTask) error {
+	if t.GetType() == datapb.CompactionType_GlobalStatsCompaction {
+		return nil
+	}
 	if err := c.meta.ValidateSegmentStateBeforeCompleteCompactionMutation(t); err != nil {
 		return err
+	}
+	// A pending ALTER can reach compaction before its DataView callback.
+	if mt, ok := c.meta.(*meta.Meta); ok && !ctask.IsL0Compaction(t.GetType()) && typeutil.HasBM25Function(t.GetSchema()) {
+		collection := mt.GetCollection(t.GetCollectionID())
+		if collection.IsCreated() && t.GetSchema().GetVersion() > collection.Schema.GetVersion() {
+			if _, err := mt.EnsureGlobalStats(collection.ID, []string{t.GetChannel()}, t.GetSchema()); err != nil {
+				return err
+			}
+		}
 	}
 	if c.meta.ReserveGroupSort(t) {
 		return nil

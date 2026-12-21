@@ -593,6 +593,14 @@ type CompositeBinlogRecordWriter struct {
 	ttlFieldValues []int64
 }
 
+func (c *CompositeBinlogRecordWriter) setGlobalOnlyBM25Fields(fields typeutil.UniqueSet) {
+	c.bm25Collector.globalOnlyFields = fields
+}
+
+func (c *CompositeBinlogRecordWriter) GetBM25Stats(fieldID int64) *BM25Stats {
+	return c.bm25Collector.bm25Stats[fieldID]
+}
+
 var _ BinlogRecordWriter = (*CompositeBinlogRecordWriter)(nil)
 
 func (c *CompositeBinlogRecordWriter) Write(r Record) error {

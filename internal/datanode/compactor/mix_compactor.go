@@ -47,6 +47,7 @@ import (
 )
 
 type mixCompactionTask struct {
+	globalStats *compactionGlobalStats
 	binlogIO    io.BinlogIO
 	cm          storage.ChunkManager
 	currentTime time.Time
@@ -173,6 +174,7 @@ func (t *mixCompactionTask) ensureLOBCompactionContext(ctx context.Context) erro
 func (t *mixCompactionTask) buildWriterOptions(ctx context.Context) []storage.RwOption {
 	writerOpts := []storage.RwOption{
 		storage.WithStorageConfig(t.compactionParams.StorageConfig),
+		storage.WithGlobalBM25Stats(t.plan.GetGlobalStatsTargets()),
 		storage.WithUseLoonFFI(t.compactionParams.UseLoonFFI),
 		storage.WithWriterFormat(t.compactionParams.GetStorageFormat()),
 	}
@@ -344,6 +346,7 @@ func (t *mixCompactionTask) writeSegment(ctx context.Context,
 ) (deletedRowCount, expiredRowCount int64, err error) {
 	entityFilter := compaction.NewEntityFilter(input.delta, t.plan.GetCollectionTtl(), t.currentTime, seg.GetCommitTimestamp())
 
+	inputStats := t.globalStats.bindInput(seg.GetSegmentID(), input.existingFields)
 	materializer, err := NewRecordMaterializer(writerSchema, writerSchema.GetFunctions(), input.existingFields)
 	if err != nil {
 		mlog.Warn(ctx, "compact wrong, failed to init record materializer", mlog.Err(err))
@@ -417,6 +420,7 @@ func (t *mixCompactionTask) writeSegment(ctx context.Context,
 				}
 			}
 			if entityFilter.Filtered(pk, ts, expireTs) {
+				inputStats.Delete(r, i)
 				if rb == nil {
 					rb = storage.NewRecordBuilder(writerSchema)
 				}
@@ -433,6 +437,7 @@ func (t *mixCompactionTask) writeSegment(ctx context.Context,
 				continue
 			}
 
+			inputStats.Add(r, i)
 			if sliceStart == -1 {
 				sliceStart = i
 			}
@@ -516,6 +521,14 @@ func (t *mixCompactionTask) Compact() (*datapb.CompactionPlanResult, error) {
 		return nil, err
 	}
 
+	var err error
+	t.globalStats, err = newCompactionGlobalStats(t.plan, t.compactionParams.StorageConfig, func(kvs map[string][]byte) error {
+		return t.binlogIO.Upload(ctx, kvs)
+	})
+	if err != nil {
+		return nil, err
+	}
+
 	ctxTimeout, cancelAll := context.WithCancel(ctx)
 	defer cancelAll()
 
@@ -532,7 +545,6 @@ func (t *mixCompactionTask) Compact() (*datapb.CompactionPlanResult, error) {
 	useMergeSort := compaction.CanMergeSort(t.plan, t.compactionParams)
 
 	var res []*datapb.CompactionSegment
-	var err error
 	indexes := newCompactionTextIndexes(t.cm, t.plan, t.compactionParams, t.collectionID, t.partitionID)
 	if useMergeSort {
 		mlog.Info(context.TODO(), "compact by merge sort")
@@ -588,7 +600,7 @@ func (t *mixCompactionTask) Compact() (*datapb.CompactionPlanResult, error) {
 		Segments: res,
 		Type:     t.plan.GetType(),
 	}
-	return planResult, nil
+	return t.globalStats.finish(planResult)
 }
 
 func (t *mixCompactionTask) Complete() {

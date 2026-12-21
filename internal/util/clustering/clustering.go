@@ -86,3 +86,13 @@ func GetClusteringKeyField(collectionSchema *schemapb.CollectionSchema) *schemap
 	}
 	return nil
 }
+
+// ValidateSchema rejects BM25 before any Global head exists as well as after flush.
+func ValidateSchema(schema *schemapb.CollectionSchema) error {
+	for _, function := range schema.GetFunctions() {
+		if function.GetType() == schemapb.FunctionType_BM25 {
+			return merr.Wrap(merr.ErrServiceUnimplemented, "clustering compaction is not supported for collections using Global Stats (BM25)")
+		}
+	}
+	return nil
+}

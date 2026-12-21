@@ -110,6 +110,13 @@ func (c *Inspector) LoadMeta() error {
 						mlog.String("state", task.GetState().String()),
 						mlog.Err(err),
 					)
+					if task.GetType() == datapb.CompactionType_GlobalStatsCompaction {
+						// A persisted plan reserves its Global until cleanup succeeds.
+						c.cleaningGuard.Lock()
+						c.cleaningTasks[task.GetPlanID()] = t
+						c.cleaningGuard.Unlock()
+						continue
+					}
 					failedTasks = append(failedTasks, task)
 					continue
 				}
