@@ -33,6 +33,7 @@ import (
 	"github.com/milvus-io/milvus/internal/compaction"
 	"github.com/milvus-io/milvus/internal/metastore/model"
 	"github.com/milvus-io/milvus/internal/storage"
+	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/vchannel/globalstats"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/objectstorage"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
@@ -469,6 +470,108 @@ func TestGlobalStatsCompactionRequiresAllocatedFileIDs(t *testing.T) {
 		_, err := newCompactionGlobalStats(s.task.plan, s.task.compactionParams.StorageConfig, nil)
 		require.ErrorIs(t, err, merr.ErrServiceInternal)
 	}
+}
+
+// Exercise actual worker files through SN loading, including a partition drop
+// before the pending positive owner is consolidated.
+func TestGlobalStatsSignedMainThroughQueryAndDrop(t *testing.T) {
+	ctx := t.Context()
+	root := t.TempDir()
+	cm := storage.NewLocalChunkManager(objectstorage.RootPath(root))
+	mainPath := func(id int64) string { return storage.GlobalBM25MainPath(root, 1, "ch", 100, 1, id) }
+	diffPath := func(id int64) string { return storage.GlobalBM25DiffPath(root, 1, "ch", 100, id) }
+	one := storage.NewBM25Stats()
+	one.Append(map[uint32]float32{7: 2})
+	positive := one.Clone()
+	positive.Merge(one)
+	negative := storage.NewBM25Stats()
+	negative.Minus(one)
+	require.NoError(t, cm.Write(ctx, diffPath(101), positive.SerializeGlobalMap()))
+	require.NoError(t, cm.Write(ctx, diffPath(102), negative.SerializeGlobalMap()))
+	input := &datapb.GlobalStatsCompactionPlan{
+		CollectionId: 1, FieldId: 100, GlobalId: 1, PreAllocatedFileIds: &datapb.IDRange{Begin: 201, End: 204},
+		Partitions: []*datapb.GlobalStatsCompactionPartition{{PartitionId: 10, InputDiffs: []*viewpb.GlobalStatsDiff{{FileIds: []int64{102}}}}},
+	}
+	plan := &datapb.CompactionPlan{PlanID: 9, Channel: "ch", GlobalStatsCompaction: input}
+	_, err := NewGlobalStatsCompactor(ctx, cm, plan, compaction.Params{}).Compact()
+	require.NoError(t, err)
+	for _, id := range []int64{201, 202} {
+		data, err := cm.Read(ctx, mainPath(id))
+		require.NoError(t, err)
+		require.Equal(t, mainBytes(t, negative), data)
+	}
+	manager := globalstats.NewManager(root, func(ctx context.Context, path string) (storage.BM25StatsReader, error) {
+		data, err := cm.Read(ctx, path)
+		if err != nil {
+			return nil, err
+		}
+		return storage.DecodeGlobalBM25Stats(data)
+	}, nil)
+	info := &model.GlobalStatsInfo{
+		Key:     model.GlobalStatsKey{CollectionID: 1, VChannel: "ch", FieldID: 100, GlobalID: 1},
+		Version: 1, Format: model.GlobalStatsFormatMap, Main: 201,
+		Partitions: []model.GlobalStatsPartition{{
+			PartitionID: 10, Main: 202,
+			Diffs: model.GlobalStatsDiffs{model.GlobalStatsSegment: {1: {FileIDs: []int64{101}}}},
+		}},
+	}
+	old, err := manager.Acquire(ctx, info.IntoProto(), nil)
+	require.NoError(t, err)
+	require.NoError(t, old.PreparePartitions(ctx, nil))
+	defer old.Release()
+	got, err := old.SelectTerms([]uint32{7})
+	require.NoError(t, err)
+	require.Equal(t, mainBytes(t, one), mainBytes(t, got))
+	invalid := info.Clone()
+	invalid.Version = 2
+	invalid.Partitions[0].Diffs = nil
+	bad, err := manager.Acquire(ctx, invalid.IntoProto(), nil)
+	require.NoError(t, err)
+	require.ErrorIs(t, bad.PreparePartitions(ctx, nil), merr.ErrDataIntegrity, "full snapshot still must be valid")
+	require.NoError(t, bad.Release())
+	dropped := info.Clone()
+	dropped.Version = 3
+	dropped.Drops = []int64{10}
+	h, err := manager.Acquire(ctx, dropped.IntoProto(), nil)
+	require.NoError(t, err)
+	require.NoError(t, h.PreparePartitions(ctx, nil))
+	got, err = h.SelectTerms([]uint32{7})
+	require.NoError(t, err)
+	require.Equal(t, mainBytes(t, storage.NewBM25Stats()), mainBytes(t, got))
+	h.Release()
+	// Draining the drop subtracts the signed partition main from the channel.
+	input.InputMain, input.InputDrops = 201, []int64{10}
+	input.PreAllocatedFileIds = &datapb.IDRange{Begin: 301, End: 304}
+	input.Partitions = []*datapb.GlobalStatsCompactionPartition{{PartitionId: 10, InputMain: 202}}
+	_, err = NewGlobalStatsCompactor(ctx, cm, plan, compaction.Params{}).Compact()
+	require.NoError(t, err)
+	data, err := cm.Read(ctx, mainPath(301))
+	require.NoError(t, err)
+	require.Equal(t, mainBytes(t, storage.NewBM25Stats()), data)
+	// Alternatively the positive owner completes: merge it into the negative main.
+	input.InputDrops = nil
+	input.PreAllocatedFileIds = &datapb.IDRange{Begin: 401, End: 404}
+	input.Partitions = []*datapb.GlobalStatsCompactionPartition{{PartitionId: 10, InputMain: 202, InputDiffs: []*viewpb.GlobalStatsDiff{{FileIds: []int64{101}}}}}
+	_, err = NewGlobalStatsCompactor(ctx, cm, plan, compaction.Params{}).Compact()
+	require.NoError(t, err)
+	for _, id := range []int64{401, 402} {
+		data, err := cm.Read(ctx, mainPath(id))
+		require.NoError(t, err)
+		require.Equal(t, mainBytes(t, one), data)
+	}
+	compacted := info.Clone()
+	compacted.Version, compacted.Main, compacted.Partitions[0].Main = 4, 401, 402
+	compacted.Partitions[0].Diffs = nil
+	h, err = manager.Acquire(ctx, compacted.IntoProto(), nil)
+	require.NoError(t, err)
+	require.NoError(t, h.PreparePartitions(ctx, nil))
+	got, err = h.SelectTerms([]uint32{7})
+	require.NoError(t, err)
+	require.Equal(t, mainBytes(t, one), mainBytes(t, got))
+	h.Release()
+	got, err = old.SelectTerms([]uint32{7})
+	require.NoError(t, err)
+	require.Equal(t, mainBytes(t, one), mainBytes(t, got), "new versions must not mutate pinned signed objects")
 }
 
 func TestClusteringRejectsGlobalStatsBeforeIO(t *testing.T) {
