@@ -1433,8 +1433,8 @@ is still running cannot be loaded or compacted until every role is upgraded.`,
 	p.Stv2SystemColumnIncludeClusteringKey = ParamItem{
 		Key:          "common.storage.stv2.splitSystemColumn.includeClusteringKey",
 		Version:      "2.6.2",
-		DefaultValue: "true",
-		Doc:          "whether split system column policy include clustering key field",
+		DefaultValue: "false",
+		Doc:          "Include clustering keys in the system column group. When disabled, regular column grouping rules apply.",
 		Export:       false,
 	}
 	p.Stv2SystemColumnIncludeClusteringKey.Init(base.mgr)
@@ -6977,6 +6977,8 @@ type dataCoordConfig struct {
 	ClusterIndexSnapshotGCRetainDuration     ParamItem `refreshable:"true"`
 	ClusterIndexVectorType                   ParamItem `refreshable:"true"`
 	ClusterIndexVectorTrainSampleRatio       ParamItem `refreshable:"true"`
+	ClusterIndexVectorScalarSampleRows       ParamItem `refreshable:"true"`
+	ClusterIndexVectorScalarSampleRatio      ParamItem `refreshable:"true"`
 	ClusterIndexVectorCentroidGrowthExponent ParamItem `refreshable:"true"`
 	ClusterIndexVectorMinCentroids           ParamItem `refreshable:"true"`
 	ClusterIndexVectorMaxCentroids           ParamItem `refreshable:"true"`
@@ -8134,7 +8136,7 @@ Migrated indexes remain readable when backfill is disabled. Historical local art
 	p.ClusterIndexPreferSegmentSizeRatio = ParamItem{
 		Key:          "dataCoord.clusterIndex.preferSegmentSizeRatio",
 		Version:      "3.1.0",
-		DefaultValue: "0.8",
+		DefaultValue: "0.9",
 		Doc:          "Preferred target segment size ratio relative to max segment size for initial cluster grouping.",
 		Export:       true,
 	}
@@ -8143,7 +8145,7 @@ Migrated indexes remain readable when backfill is disabled. Historical local art
 	p.ClusterIndexGroupSplitSizeMultiplier = ParamItem{
 		Key:          "dataCoord.clusterIndex.groupSplitSizeMultiplier",
 		Version:      "3.1.0",
-		DefaultValue: "1.5",
+		DefaultValue: "2.0",
 		Doc:          "Multiplier on maxSegmentRows defining R_max_group for online Group Split.",
 		Export:       true,
 	}
@@ -8356,6 +8358,24 @@ Migrated indexes remain readable when backfill is disabled. Historical local art
 		Export:       true,
 	}
 	p.ClusterIndexVectorTrainSampleRatio.Init(base.mgr)
+
+	p.ClusterIndexVectorScalarSampleRows = ParamItem{
+		Key:          "dataCoord.clusterIndex.vector.scalarSampleRows",
+		Version:      "3.1.0",
+		DefaultValue: "512",
+		Doc:          "Maximum scalar candidates per vector Init or Refresh snapshot (0 disables sampling, capped at 8192).",
+		Export:       true,
+	}
+	p.ClusterIndexVectorScalarSampleRows.Init(base.mgr)
+
+	p.ClusterIndexVectorScalarSampleRatio = ParamItem{
+		Key:          "dataCoord.clusterIndex.vector.scalarSampleRatio",
+		Version:      "3.1.0",
+		DefaultValue: "1.0",
+		Doc:          "Fraction of physical rows sampled before applying scalarSampleRows, in [0, 1].",
+		Export:       true,
+	}
+	p.ClusterIndexVectorScalarSampleRatio.Init(base.mgr)
 
 	p.ClusterIndexVectorCentroidGrowthExponent = ParamItem{
 		Key:          "dataCoord.clusterIndex.vector.centroidGrowthExponent",
