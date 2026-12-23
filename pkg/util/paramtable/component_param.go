@@ -6953,8 +6953,6 @@ type dataCoordConfig struct {
 	ClusteringCompactionMaxClusterSize         ParamItem `refreshable:"true"`
 
 	// Cluster Index (dataCoord.clusterIndex.*)
-	ClusterIndexEnable                       ParamItem `refreshable:"true"`
-	ClusterIndexAutoEnable                   ParamItem `refreshable:"true"`
 	ClusterIndexInitDataSizeMultiplierLimit  ParamItem `refreshable:"true"`
 	ClusterIndexAnalyzeMaxMemoryRatio        ParamItem `refreshable:"true"`
 	ClusterIndexPreferSegmentSizeRatio       ParamItem `refreshable:"true"`
@@ -8105,24 +8103,6 @@ Migrated indexes remain readable when backfill is disabled. Historical local art
 		Export:       true,
 	}
 	p.ClusteringCompactionMaxClusterSize.Init(base.mgr)
-
-	p.ClusterIndexEnable = ParamItem{
-		Key:          "dataCoord.clusterIndex.enable",
-		Version:      "3.1.0",
-		DefaultValue: "false",
-		Doc:          "Enable Cluster Index background tasks (Init / Shuffle / Refresh).",
-		Export:       true,
-	}
-	p.ClusterIndexEnable.Init(base.mgr)
-
-	p.ClusterIndexAutoEnable = ParamItem{
-		Key:          "dataCoord.clusterIndex.autoEnable",
-		Version:      "3.1.0",
-		DefaultValue: "false",
-		Doc:          "Enable automatic Cluster Index background patrol and scheduling.",
-		Export:       true,
-	}
-	p.ClusterIndexAutoEnable.Init(base.mgr)
 
 	p.ClusterIndexInitDataSizeMultiplierLimit = ParamItem{
 		Key:          "dataCoord.clusterIndex.initDataSizeMultiplierLimit",

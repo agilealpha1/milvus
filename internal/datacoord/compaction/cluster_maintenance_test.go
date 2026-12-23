@@ -194,8 +194,6 @@ func setupClusterMaintenanceFixture(t *testing.T) (
 	pt := paramtable.Get()
 	pt.Save(pt.DataCoordCfg.EnableCompaction.Key, "true")
 	pt.Save(pt.DataCoordCfg.EnableAutoCompaction.Key, "true")
-	pt.Save(pt.DataCoordCfg.ClusterIndexEnable.Key, "true")
-	pt.Save(pt.DataCoordCfg.ClusterIndexAutoEnable.Key, "true")
 	pt.Save(pt.DataCoordCfg.SegmentChangeEnabled.Key, "true")
 	pt.Save(pt.DataCoordCfg.SegmentMaxSize.Key, "1") // 1 MiB => 10x threshold = 10 MiB
 	pt.Save(pt.DataCoordCfg.ClusterIndexInitDataSizeMultiplierLimit.Key, "10")
@@ -206,8 +204,6 @@ func setupClusterMaintenanceFixture(t *testing.T) (
 	t.Cleanup(func() {
 		pt.Reset(pt.DataCoordCfg.EnableCompaction.Key)
 		pt.Reset(pt.DataCoordCfg.EnableAutoCompaction.Key)
-		pt.Reset(pt.DataCoordCfg.ClusterIndexEnable.Key)
-		pt.Reset(pt.DataCoordCfg.ClusterIndexAutoEnable.Key)
 		pt.Reset(pt.DataCoordCfg.SegmentChangeEnabled.Key)
 		pt.Reset(pt.DataCoordCfg.SegmentMaxSize.Key)
 		pt.Reset(pt.DataCoordCfg.ClusterIndexInitDataSizeMultiplierLimit.Key)
@@ -273,7 +269,7 @@ func TestClusterMaintenanceInitThresholdForBothAutoAndManualAndReconcile(t *test
 	_, err := mt.DataViewManager.OnCreateCollection(ctx, dataview.CreateCollectionDataViewEvent{CollectionID: 10, VChannels: []string{"ch-1"}})
 	require.NoError(t, err)
 
-	// 1. Add 4 MiB sorted L1 (< 10 MiB threshold): BOTH auto patrol AND manual trigger MUST refuse to schedule Init!
+	// 1. Add 4 MiB sorted L1 (< 10 MiB threshold): BOTH patrol AND event-driven wake MUST refuse to schedule Init!
 	require.NoError(t, mt.AddSegment(ctx, meta.NewSegmentInfo(&datapb.SegmentInfo{
 		ID: 101, CollectionID: 10, PartitionID: 20, InsertChannel: "ch-1",
 		State: commonpb.SegmentState_Flushed, Level: datapb.SegmentLevel_L1, IsSorted: true, NumOfRows: 1000,
@@ -285,41 +281,47 @@ func TestClusterMaintenanceInitThresholdForBothAutoAndManualAndReconcile(t *test
 	ctrl.runOnce(ctx, maintenancePatrol)
 	require.Empty(t, sched.tasks, "auto patrol must not schedule Init below 10x max_segment_size")
 
-	taskID, triggered, err := ctrl.triggerInitialAnalyzeForCollection(ctx, coll)
-	require.NoError(t, err)
-	require.False(t, triggered, "manual trigger must ALSO enforce 10x max_segment_size threshold (no manual exemption)")
-	require.Zero(t, taskID)
-	require.Empty(t, sched.tasks)
+	ctrl.notifyCollection(coll.ID)
+	ctrl.runOnce(ctx, maintenanceWake)
+	require.Empty(t, sched.tasks, "event-driven wake must ALSO enforce 10x max_segment_size threshold")
 
-	// 2. Add another 8 MiB sorted L1 (total = 12 MiB >= 10 MiB), pause auto switch, and verify manual trigger works.
+	// 2. Add another 8 MiB legacy unowned L2 segment (total = 12 MiB >= 10 MiB), pause auto switch, then verify event-driven wake schedules Init immediately!
 	require.NoError(t, mt.AddSegment(ctx, meta.NewSegmentInfo(&datapb.SegmentInfo{
 		ID: 102, CollectionID: 10, PartitionID: 20, InsertChannel: "ch-1",
-		State: commonpb.SegmentState_Flushed, Level: datapb.SegmentLevel_L1, IsSorted: true, NumOfRows: 2000,
+		State: commonpb.SegmentState_Flushed, Level: datapb.SegmentLevel_L2, IsSorted: true, NumOfRows: 2000,
 		Binlogs: []*datapb.FieldBinlog{{FieldID: 100, Binlogs: []*datapb.Binlog{{LogID: 2, LogSize: 8 * meta.MB, MemorySize: 8 * meta.MB}}}},
 	})))
 	_, err = mt.DataViewManager.RecomputeNow(ctx, 10, mt.LoadableProjection)
 	require.NoError(t, err)
 
-	paramtable.Get().Save(paramtable.Get().DataCoordCfg.ClusterIndexAutoEnable.Key, "false")
+	paramtable.Get().Save(paramtable.Get().DataCoordCfg.EnableAutoCompaction.Key, "false")
+	ctrl.notifyCollection(coll.ID)
+	ctrl.runOnce(ctx, maintenanceWake)
 	ctrl.runOnce(ctx, maintenancePatrol)
-	require.Empty(t, sched.tasks, "ClusterIndexAutoEnable=false must pause automatic patrol")
+	require.Empty(t, sched.tasks, "EnableAutoCompaction=false must pause automatic Init")
 
-	taskID, triggered, err = ctrl.triggerInitialAnalyzeForCollection(ctx, coll)
-	require.NoError(t, err)
-	require.True(t, triggered)
-	require.NotZero(t, taskID)
-	require.Len(t, sched.tasks, 1)
+	paramtable.Get().Save(paramtable.Get().DataCoordCfg.EnableAutoCompaction.Key, "true")
+	ctrl.notifyCollection(coll.ID)
+	ctrl.runOnce(ctx, maintenanceWake)
+	require.Len(t, sched.tasks, 1, "maintenanceWake must immediately schedule Init for notified dirty collection without waiting for patrol")
 
-	storedInit := analyzeMeta.GetTask(taskID)
+	allInit := analyzeMeta.GetAllTasks()
+	require.Len(t, allInit, 1)
+	var storedInit *indexpb.AnalyzeTask
+	var taskID int64
+	for id, tk := range allInit {
+		taskID = id
+		storedInit = tk
+	}
 	require.NotNil(t, storedInit)
-	require.True(t, storedInit.GetIsManual())
+	require.NotZero(t, taskID)
+	require.ElementsMatch(t, []int64{101, 102}, storedInit.GetSegmentIDs(), "historical Level=L2 && ClusterGroupId=0 segment must be included in Init sampling")
 	require.EqualValues(t, 1, storedInit.GetCandidateSnapshot().GetVersion())
 	analyzeVer, ok := metautil.ParseClusterSnapshotRefAnalyzeVersion(storedInit.GetCandidateSnapshot())
 	require.True(t, ok, "Init candidate snapshot must use 7-level <analyze_version> path")
 	require.Equal(t, taskID, analyzeVer)
 
 	// 3. Complete Init task and reconcile V=1 into DataView + DeltaLedger + AnalyzeTask.Reconciled in one atomic step.
-	paramtable.Get().Save(paramtable.Get().DataCoordCfg.ClusterIndexAutoEnable.Key, "true")
 	scope := &clusteringpb.ClusterScope{CollectionId: 10, PartitionId: 20, Channel: "ch-1", FieldId: 101}
 	writeMaintenanceScalarSnapshot(t, mt.ChunkManager, scope, storedInit.GetCandidateSnapshot().GetPath(),
 		taskID, 1, storedInit.GetAnalyzeTime(), []*clusteringpb.GroupState{
@@ -332,9 +334,7 @@ func TestClusterMaintenanceInitThresholdForBothAutoAndManualAndReconcile(t *test
 	}))
 
 	ctrl.runOnce(ctx, maintenanceWake)
-	reconciledTask := analyzeMeta.GetTask(taskID)
-	require.NotNil(t, reconciledTask, "manual Init task must remain queryable in AnalyzeMeta for GetCompactionState until GC retention")
-	require.True(t, reconciledTask.GetReconciled())
+	require.Nil(t, analyzeMeta.GetTask(taskID), "automatic Init task must be cleaned from AnalyzeMeta once V=1 is reconciled into DataView")
 	require.GreaterOrEqual(t, shuffleCount.Load(), int64(1))
 
 	lease, err := mt.DataViewManager.Latest(ctx, 10)
@@ -728,24 +728,22 @@ func TestClusterMaintenanceAutoCompactionToggleAndMultiPartitionManualInit(t *te
 	_, err = mt.DataViewManager.RecomputeNow(ctx, 60, mt.LoadableProjection)
 	require.NoError(t, err)
 
-	// F20: Collection-level autocompaction=false MUST prevent automatic patrol from scheduling Init!
+	// F20: Collection-level autocompaction=false MUST prevent both patrol and event-driven wake from scheduling Init!
+	ctrl.notifyCollection(coll.ID)
+	ctrl.runOnce(ctx, maintenanceWake)
 	ctrl.runOnce(ctx, maintenancePatrol)
-	require.Empty(t, sched.tasks, "collection.autocompaction.enabled=false must block automatic Init patrol")
+	require.Empty(t, sched.tasks, "collection.autocompaction.enabled=false must block automatic Init")
 
-	// F18: Manual trigger schedules Init for BOTH partitions 70 and 71 with a shared AnalyzeTime!
-	firstID, triggered, err := ctrl.triggerInitialAnalyzeForCollection(ctx, coll)
-	require.NoError(t, err)
-	require.True(t, triggered)
-	require.NotZero(t, firstID)
+	// Enabling collection autocompaction and firing Meta.NotifyClusterMaintenance schedules Init for BOTH partitions 70 and 71 on maintenanceWake!
+	coll.Properties = []*commonpb.KeyValuePair{
+		{Key: common.CollectionAutoCompactionKey, Value: "true"},
+	}
+	mt.SetClusterMaintenanceNotifier(ctrl.notifyCollection)
+	mt.NotifyClusterMaintenance(coll.ID)
+	ctrl.runOnce(ctx, maintenanceWake)
 	require.Len(t, sched.tasks, 2)
 	allTasks := analyzeMeta.GetAllTasks()
 	require.Len(t, allTasks, 2)
-	var times []uint64
-	for _, tk := range allTasks {
-		require.True(t, tk.GetIsManual())
-		times = append(times, tk.GetAnalyzeTime())
-	}
-	require.Equal(t, times[0], times[1], "multi-partition manual Init tasks must share batch AnalyzeTime for GetCompactionState aggregation")
 }
 
 func TestTruncateBlocksCompactedAncestorAndAbortedInitFromPublishingStaleV1(t *testing.T) {

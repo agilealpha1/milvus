@@ -79,6 +79,8 @@ type clusterMaintenanceController struct {
 	inFlightInitScopes  map[meta.ClusterScopeKey]bool
 	inFlightRefreshes   map[meta.ClusterScopeKey]*clusterRefreshTask
 	pendingPostInitShuf map[int64]struct{}
+	dirtyCollections    map[int64]struct{}
+	wakeAll             bool
 	wakeCh              chan struct{}
 }
 
@@ -99,6 +101,7 @@ func newClusterMaintenanceController(
 		inFlightInitScopes:  make(map[meta.ClusterScopeKey]bool),
 		inFlightRefreshes:   make(map[meta.ClusterScopeKey]*clusterRefreshTask),
 		pendingPostInitShuf: make(map[int64]struct{}),
+		dirtyCollections:    make(map[int64]struct{}),
 		wakeCh:              make(chan struct{}, 1),
 	}
 }
@@ -119,6 +122,26 @@ func (c *clusterMaintenanceController) signalWake() {
 	case c.wakeCh <- struct{}{}:
 	default:
 	}
+}
+
+func (c *clusterMaintenanceController) signalWakeAll() {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	c.wakeAll = true
+	c.mu.Unlock()
+	c.signalWake()
+}
+
+func (c *clusterMaintenanceController) notifyCollection(collectionID int64) {
+	if c == nil || collectionID <= 0 {
+		return
+	}
+	c.mu.Lock()
+	c.dirtyCollections[collectionID] = struct{}{}
+	c.mu.Unlock()
+	c.signalWake()
 }
 
 func (c *clusterMaintenanceController) wakeChan() <-chan struct{} {
@@ -201,6 +224,7 @@ func (c *clusterMaintenanceController) clearCollectionState(collectionID int64) 
 		}
 	}
 	delete(c.pendingPostInitShuf, collectionID)
+	delete(c.dirtyCollections, collectionID)
 	c.mu.Unlock()
 }
 
@@ -312,14 +336,7 @@ const (
 func autoClusterIndexEnabled() bool {
 	cfg := &Params.DataCoordCfg
 	return cfg.EnableCompaction.GetAsBool() &&
-		cfg.EnableAutoCompaction.GetAsBool() &&
-		cfg.ClusterIndexEnable.GetAsBool() &&
-		cfg.ClusterIndexAutoEnable.GetAsBool()
-}
-
-func manualClusterIndexEnabled() bool {
-	cfg := &Params.DataCoordCfg
-	return cfg.EnableCompaction.GetAsBool() && cfg.ClusterIndexEnable.GetAsBool()
+		cfg.EnableAutoCompaction.GetAsBool()
 }
 
 func (c *clusterMaintenanceController) runOnce(ctx context.Context, event maintenanceEvent) {
@@ -337,20 +354,48 @@ func (c *clusterMaintenanceController) runOnce(ctx context.Context, event mainte
 	for cid := range c.pendingPostInitShuf {
 		collectionsToShuffle[cid] = struct{}{}
 	}
+	fullScan := event == maintenancePatrol || c.wakeAll
+	var dirtyIDs []int64
+	if fullScan {
+		c.wakeAll = false
+		clear(c.dirtyCollections)
+	} else if len(c.dirtyCollections) > 0 {
+		dirtyIDs = make([]int64, 0, len(c.dirtyCollections))
+		for cid := range c.dirtyCollections {
+			dirtyIDs = append(dirtyIDs, cid)
+		}
+		clear(c.dirtyCollections)
+		slices.Sort(dirtyIDs)
+	}
 	c.mu.Unlock()
 
-	// Automatic patrol & background shuffle require all 4 switches:
-	// EnableCompaction && EnableAutoCompaction && ClusterIndexEnable && ClusterIndexAutoEnable.
 	if !autoClusterIndexEnabled() {
 		return
 	}
-	if event != maintenancePatrol {
-		c.dispatchShuffles(ctx, collectionsToShuffle)
-		return
+
+	var collections []*meta.CollectionInfo
+	if fullScan {
+		collections = c.mt.CollectionsForPreparation(ctx)
+	} else {
+		if len(dirtyIDs) == 0 {
+			c.dispatchShuffles(ctx, collectionsToShuffle)
+			return
+		}
+		collections = make([]*meta.CollectionInfo, 0, len(dirtyIDs))
+		for _, cid := range dirtyIDs {
+			rawColl := c.mt.GetCollection(cid)
+			if rawColl == nil {
+				continue
+			}
+			prepared, err := c.mt.CollectionForPreparation(ctx, rawColl)
+			if err != nil || prepared == nil {
+				continue
+			}
+			collections = append(collections, prepared)
+		}
 	}
 
 	cfg := &Params.DataCoordCfg
-	collections := c.mt.CollectionsForPreparation(ctx)
 	for _, coll := range collections {
 		if ctx.Err() != nil {
 			return
@@ -454,77 +499,6 @@ func (c *clusterMaintenanceController) dispatchShuffles(ctx context.Context, col
 	}
 }
 
-// triggerInitialAnalyzeForCollection schedules ClusterStatsInit (pure AnalyzeTask) for any
-// uninitialized partition scopes on ManualTrigger. Requires EnableCompaction && ClusterIndexEnable,
-// and STILL enforces total_sorted_l1_bytes >= initDataSizeMultiplier(10) * max_segment_size!
-func (c *clusterMaintenanceController) triggerInitialAnalyzeForCollection(ctx context.Context, coll *meta.CollectionInfo) (int64, bool, error) {
-	if c == nil || c.mt == nil || c.mt.DataViewManager == nil || c.allocator == nil || c.analyzeMeta == nil || c.analyzeScheduler == nil {
-		return 0, false, nil
-	}
-	if coll == nil || coll.IsExternal() || coll.Schema == nil {
-		return 0, false, nil
-	}
-	// TODO(cluster-index): support CMEK-encrypted collections.
-	if hookutil.ContainsCipherProperties(coll.Schema.GetProperties(), nil) {
-		return 0, false, nil
-	}
-	if !manualClusterIndexEnabled() || c.mt.IsCollectionCompactionBlocked(coll.ID) {
-		return 0, false, nil
-	}
-	field := clustering.GetClusteringKeyField(coll.Schema)
-	if field == nil {
-		return 0, false, nil
-	}
-	isVector := clusterutil.IsVectorClusterDataType(field.GetDataType())
-	isScalar := clusterutil.IsScalarClusterDataType(field.GetDataType()) && Params.DataCoordCfg.SegmentChangeEnabled.GetAsBool()
-	if !isVector && !isScalar {
-		return 0, false, nil
-	}
-	if isVector {
-		_, hasIdx, supported, err := policy.ResolveScopeVectorIndex(c.indexMeta, coll.ID, field.GetFieldID())
-		if err != nil {
-			return 0, false, err
-		}
-		if !hasIdx || !supported {
-			return 0, false, nil
-		}
-	}
-
-	lease, err := c.mt.DataViewManager.Latest(ctx, coll.ID)
-	if err != nil || lease == nil {
-		return 0, false, err
-	}
-	defer lease.Deref()
-	dv := lease.DataView()
-	if dv == nil {
-		return 0, false, nil
-	}
-
-	var firstTaskID int64
-	scheduled := false
-	batchAnalyzeTime := tsoutil.ComposeTSByTime(time.Now())
-	for _, shard := range dv.GetShards() {
-		for _, part := range shard.GetPartitions() {
-			if len(part.GetClusterStats()) > 0 {
-				continue
-			}
-			scope := &clusteringpb.ClusterScope{
-				CollectionId: coll.ID,
-				PartitionId:  part.GetPartitionId(),
-				Channel:      shard.GetVchannel(),
-				FieldId:      field.GetFieldID(),
-			}
-			if tid, ok := c.maybeScheduleInitialAnalyze(ctx, coll, field, scope, part.GetSegmentIds(), isVector, true, batchAnalyzeTime); ok {
-				if firstTaskID == 0 {
-					firstTaskID = tid
-				}
-				scheduled = true
-			}
-		}
-	}
-	return firstTaskID, scheduled, nil
-}
-
 func (c *clusterMaintenanceController) hasActiveInitTask(scope *clusteringpb.ClusterScope) bool {
 	if c == nil || c.analyzeMeta == nil || scope == nil {
 		return false
@@ -585,7 +559,7 @@ func (c *clusterMaintenanceController) maybeScheduleInitialAnalyze(
 		if seg == nil || seg.GetNumOfRows() <= 0 || seg.GetCompacted() || seg.GetIsImporting() || seg.GetIsInvisible() {
 			continue
 		}
-		if clusterutil.MixLevel(seg.GetLevel()) != datapb.SegmentLevel_L1 {
+		if seg.GetLevel() == datapb.SegmentLevel_L0 || clusterutil.HasClusterOwnership(seg) {
 			continue
 		}
 		segs = append(segs, seg)
@@ -670,7 +644,13 @@ func (c *clusterMaintenanceController) maybeScheduleInitialAnalyze(
 		return 0, false
 	}
 	at := analyze.NewAnalyzeTask(task, c.mt, c.analyzeMeta)
-	at.SetOnComplete(func(_ *indexpb.AnalyzeTask) { c.signalWake() })
+	at.SetOnComplete(func(done *indexpb.AnalyzeTask) {
+		if done != nil && done.GetCollectionID() > 0 {
+			c.notifyCollection(done.GetCollectionID())
+			return
+		}
+		c.signalWakeAll()
+	})
 	c.analyzeScheduler.Enqueue(at)
 	mlog.Info(ctx, "scheduled ClusterStatsInit AnalyzeTask",
 		mlog.Int64("taskID", taskID),
@@ -1005,8 +985,9 @@ func (c *clusterMaintenanceController) evaluateScope(
 			continue
 		}
 		lvl := clusterutil.MixLevel(seg.GetLevel())
-		if lvl == datapb.SegmentLevel_L1 {
-			// Hard Gate: visible flushed L1 segments predating analyze_time block Refresh until shuffled.
+		if lvl != datapb.SegmentLevel_L0 && !clusterutil.HasClusterOwnership(seg) {
+			// Hard Gate: visible flushed unclustered segments (including historical L2 with ClusterGroupId == 0)
+			// predating analyze_time block Refresh until shuffled into grouped L2.
 			if meta.IsFlushed(seg) && analyzeTime > 0 {
 				segTs := segmentGateTimestamp(seg)
 				if segTs > 0 && segTs < analyzeTime {
@@ -1191,6 +1172,6 @@ func (c *clusterMaintenanceController) onRefreshTerminal(
 		c.mu.Lock()
 		c.pendingPostInitShuf[scope.GetCollectionId()] = struct{}{}
 		c.mu.Unlock()
-		c.signalWake()
+		c.notifyCollection(scope.GetCollectionId())
 	}
 }

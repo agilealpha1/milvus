@@ -1113,6 +1113,9 @@ func (s *Server) watchCollectionAlters() {
 			meta.NotifyCollectionIndexBuild(s.notifyIndexChan, updated.ID)
 		}
 		meta.NotifyCollectionStatsBuild(s.notifyStatsChan, updated.ID)
+		if s.meta != nil {
+			s.meta.NotifyClusterMaintenance(updated.ID)
+		}
 	})
 }
 
@@ -1183,6 +1186,7 @@ func (s *Server) initCompaction() error {
 		analyzeCallbackRegistrar = s.analyzeInspector
 	}
 	triggerMgr.InitClusterMaintenance(s.analyzeMeta, s.globalScheduler, analyzeCallbackRegistrar)
+	s.meta.SetClusterMaintenanceNotifier(triggerMgr.NotifyCollectionClusterMaintenance)
 	s.compactionTriggerManager = triggerMgr
 	s.compactionTrigger = compaction.NewCompactionTrigger(s.meta, s.indexMeta, s.compactionInspector, s.allocator, s.handler, s.indexEngineVersionManager)
 	return nil
@@ -1472,6 +1476,7 @@ func (s *Server) postFlush(ctx context.Context, segmentID UniqueID) error {
 			meta.NotifySegmentStatsBuild(segmentID)
 		}
 	}
+	s.meta.NotifyClusterMaintenance(seg.GetCollectionID())
 
 	// Insert / delta counts come from Statistics. Stats array is iterated
 	// because Statistics doesn't carry a per-segment stat-file count — V3
